@@ -1,127 +1,178 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Chip-level tests for Tiny Apple (cocotb, Icarus).
+#   test_vga_sync      640x480 @ 60 Hz hsync/vsync timing
+#   test_keyframes     the picture drawn for several keyframes matches the
+#                      Scale2x model of tools/video_keyframes.json, dot by dot
+#                      (RTL only: forces the keyframe counter)
+#   test_audio_pause   the speaker toggles, and ui[0] freezes it
+#
+# The song itself is checked tick for tick against the TT03 player by
+# test/song_tb.v.
+
+import json
+import os
+
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
+from cocotb.handle import Force, Release
+from cocotb.triggers import ClockCycles, ReadOnly, RisingEdge
 
-import os
-import glob
-import itertools
-from PIL import Image, ImageChops
+H_TOTAL, V_TOTAL = 800, 525
+GL = os.environ.get("GATES") == "yes"
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+with open(os.path.join(HERE, "..", "tools", "video_keyframes.json")) as f:
+    KEYFRAMES = [[[int(c) for c in row] for row in kf] for kf in json.load(f)["keyframes"]]
 
 
-@cocotb.test()
-async def test_project(dut):
+def scale2x(kf):
+    """Dots (32x24) as the chip draws them: EPX with edge replication."""
+    h, w = len(kf), len(kf[0])
 
-    # Set clock period to 40 ns (25 MHz)
-    CLOCK_PERIOD = 40
+    def at(y, x):
+        return kf[min(max(y, 0), h - 1)][min(max(x, 0), w - 1)]
 
-    # Set VGA timing parameters matching hvsync_generator.v
-    H_DISPLAY = 640
-    H_FRONT   =  16
-    H_SYNC    =  96
-    H_BACK    =  48
-    V_DISPLAY = 480
-    V_FRONT   =  10
-    V_SYNC    =   2
-    V_BACK    =  33
+    out = [[0] * (2 * w) for _ in range(2 * h)]
+    for y in range(h):
+        for x in range(w):
+            for dy in (0, 1):
+                for dx in (0, 1):
+                    hn = at(y, x + (1 if dx else -1))
+                    vn = at(y + (1 if dy else -1), x)
+                    dn = at(y + (1 if dy else -1), x + (1 if dx else -1))
+                    out[2 * y + dy][2 * x + dx] = hn if (hn == vn == dn) else kf[y][x]
+    return out
 
-    # Number of frames to capture
-    CAPTURE_FRAMES = 3
 
-    # Derived constants
-    H_SYNC_START = H_DISPLAY + H_FRONT
-    H_SYNC_END = H_SYNC_START + H_SYNC
-    H_TOTAL = H_SYNC_END + H_BACK
-    V_SYNC_START = V_DISPLAY + V_FRONT
-    V_SYNC_END = V_SYNC_START + V_SYNC
-    V_TOTAL = V_SYNC_END + V_BACK
-
-    # Palette mapping uo_out values to RGB color
-    # uo_out = {hsync, B[0], G[0], R[0], vsync, B[1], G[1], R[1]}
-    palette = [bytes(3)] * 256
-    for r1, r0, g1, g0, b1, b0 in itertools.product(range(2), repeat=6):
-        red = 170*r1 + 85*r0
-        green = 170*g1 + 85*g0
-        blue = 170*b1 + 85*b0
-        color_index = b0<<6|g0<<5|r0<<4|b1<<2|g1<<1|r1<<0
-        for sync_bits in (0x00, 0x08, 0x80, 0x88):
-            palette[color_index | sync_bits] = bytes((red, green, blue))
-
-    # Set up the clock
-    clock = Clock(dut.clk, CLOCK_PERIOD, unit="ns")
-    cocotb.start_soon(clock.start())
-
-    # Reset the design
+async def start(dut):
+    cocotb.start_soon(Clock(dut.clk, 40, unit="ns").start())
     dut.ena.value = 1
     dut.ui_in.value = 0
     dut.uio_in.value = 0
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 10)
     dut.rst_n.value = 1
-    await ClockCycles(dut.clk, 2)
 
-    # Define some functions for capturing lines & frames
 
-    async def check_line(expected_vsync):
-        for i in range(H_TOTAL):
-            hsync = int(dut.uo_out.value[7])
-            vsync = int(dut.uo_out.value[3])
-            assert hsync == (0 if H_SYNC_START <= i < H_SYNC_END else 1), "Unexpected hsync pattern"
-            assert vsync == expected_vsync, "Unexpected vsync pattern"
-            await ClockCycles(dut.clk, 1)
+def hsync(dut):
+    return int(dut.uo_out.value) >> 7 & 1
 
-    async def capture_line(framebuffer, offset):
-        for i in range(H_TOTAL):
-            hsync = int(dut.uo_out.value[7])
-            vsync = int(dut.uo_out.value[3])
-            assert hsync == (0 if H_SYNC_START <= i < H_SYNC_END else 1), "Unexpected hsync pattern"
-            assert vsync == 1, "Unexpected vsync pattern"
-            if i < H_DISPLAY:
-                framebuffer[offset+3*i:offset+3*i+3] = palette[int(dut.uo_out.value)]
-            await ClockCycles(dut.clk, 1)
 
-    async def skip_frame(frame_num):
-        dut._log.info(f"Skipping frame {frame_num}")
-        await ClockCycles(dut.clk, H_TOTAL*V_TOTAL)
+def vsync(dut):
+    return int(dut.uo_out.value) >> 3 & 1
 
-    async def capture_frame(frame_num, check_sync=True):
-        framebuffer = bytearray(V_DISPLAY*H_DISPLAY*3)
-        for j in range(V_DISPLAY):
-            dut._log.info(f"Frame {frame_num}, line {j} (display)")
-            line = await capture_line(framebuffer, 3*j*H_DISPLAY)
-        if check_sync:
-            for j in range(j, j+V_FRONT):
-                dut._log.info(f"Frame {frame_num}, line {j} (front porch)")
-                await check_line(1)
-            for j in range(j, j+V_SYNC):
-                dut._log.info(f"Frame {frame_num}, line {j} (sync pulse)")
-                await check_line(0)
-            for j in range(j, j+V_BACK):
-                dut._log.info(f"Frame {frame_num}, line {j} (back porch)")
-                await check_line(1)
-        else:
-            dut._log.info(f"Frame {frame_num}, skipping non-display lines")
-            await ClockCycles(dut.clk, H_TOTAL*(V_TOTAL-V_DISPLAY))
-        frame = Image.frombytes('RGB', (H_DISPLAY, V_DISPLAY), bytes(framebuffer))
-        return frame
 
-    # Start capturing
+def pixel(dut):
+    v = int(dut.uo_out.value)
+    return v & 0x77  # all six colour bits
 
-    os.makedirs("output", exist_ok=True)
 
-    for i in range(CAPTURE_FRAMES):
-        frame = await capture_frame(i)
-        frame.save(f"output/frame{i}.png")
+async def sync_to_vsync(dut):
+    """Return once the output shows position (0, 490): the first vsync-low pixel."""
+    await RisingEdge(dut.clk)
+    await ReadOnly()
+    while vsync(dut) == 0:
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+    while vsync(dut) == 1:
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+
+
+class Beam:
+    """Steps the simulation to given (x, y) positions of the outgoing picture."""
+
+    def __init__(self, dut):
+        self.dut = dut
+        self.pos = 490 * H_TOTAL  # after sync_to_vsync
+
+    async def goto(self, x, y, frames_ahead=0):
+        target = (y * H_TOTAL + x) + frames_ahead * H_TOTAL * V_TOTAL
+        while target <= self.pos:
+            target += H_TOTAL * V_TOTAL
+        await ClockCycles(self.dut.clk, target - self.pos)
+        await ReadOnly()
+        self.pos = target % (H_TOTAL * V_TOTAL)
 
 
 @cocotb.test()
-async def compare_reference(dut):
+async def test_vga_sync(dut):
+    await start(dut)
+    await sync_to_vsync(dut)
+    beam = Beam(dut)
+    for x, want in [(0, 1), (655, 1), (656, 0), (751, 0), (752, 1), (799, 1)]:
+        await beam.goto(x, 100)
+        assert hsync(dut) == want, f"hsync at x={x} is {hsync(dut)}, want {want}"
+    for y, want in [(489, 1), (490, 0), (491, 0), (492, 1), (524, 1), (0, 1)]:
+        await beam.goto(10, y)
+        assert vsync(dut) == want, f"vsync at y={y} is {vsync(dut)}, want {want}"
+    for x, y in [(640, 100), (799, 300), (100, 480), (300, 524)]:
+        await beam.goto(x, y)
+        assert pixel(dut) == 0, f"pixel lit in blanking at ({x}, {y})"
 
-    for img in glob.glob("output/frame*.png"):
-        basename = img.removeprefix("output/")
-        dut._log.info(f"Comparing {basename} to reference image")
-        frame = Image.open(img)
-        ref = Image.open(f"reference/{basename}")
-        diff = ImageChops.difference(frame, ref)
-        if diff.getbbox() is not None:
-            diff.save(f"output/diff_{basename}")
-            assert False, f"Rendered {basename} differs from reference image"
+
+async def check_picture(dut, beam, k):
+    want = scale2x(KEYFRAMES[k])
+    bad = 0
+    for dy in range(24):
+        for dx in range(32):
+            await beam.goto(dx * 20 + 10, dy * 20 + 10)
+            got = 1 if pixel(dut) == 0x77 else 0
+            assert pixel(dut) in (0, 0x77), "colour bits disagree"
+            if got != want[dy][dx]:
+                bad += 1
+    rows = ["".join("#" if c else "." for c in r) for r in want]
+    assert bad == 0, f"keyframe {k}: {bad} dots differ; expected\n" + "\n".join(rows)
+    dut._log.info(f"keyframe {k}: all 768 dots match")
+
+
+@cocotb.test()
+async def test_keyframes(dut):
+    await start(dut)
+    await sync_to_vsync(dut)
+    beam = Beam(dut)
+    # keyframe 0 straight after reset
+    await beam.goto(0, 0, frames_ahead=1)
+    await check_picture(dut, beam, 0)
+    if GL:
+        return
+    n = len(KEYFRAMES)
+    for k in sorted({1, n // 4, n // 2, (3 * n) // 4, n - 1}):
+        await RisingEdge(dut.clk)
+        beam.pos = (beam.pos + 1) % (H_TOTAL * V_TOTAL)
+        dut.user_project.kf.value = Force(k)
+        # let a whole frame pass so the row register holds the new picture
+        await beam.goto(0, 0, frames_ahead=1)
+        await check_picture(dut, beam, k)
+    await RisingEdge(dut.clk)
+    dut.user_project.kf.value = Release()
+
+
+@cocotb.test()
+async def test_audio_pause(dut):
+    await start(dut)
+    assert (int(dut.uio_oe.value) & 0xC0) == 0xC0, "audio pins not driven"
+
+    async def toggles(cycles):
+        n = 0
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        last = int(dut.uio_out.value) >> 7 & 1
+        for _ in range(cycles // 100):
+            await ClockCycles(dut.clk, 100)
+            await ReadOnly()
+            out = int(dut.uio_out.value)
+            assert (out >> 7 & 1) != (out >> 6 & 1), "uio[6] is not the inverse of uio[7]"
+            if (out >> 7 & 1) != last:
+                n += 1
+                last = out >> 7 & 1
+        return n
+
+    playing = await toggles(3_000_000)  # 0.12 s of song
+    assert playing > 10, f"speaker toggled only {playing} times"
+    await RisingEdge(dut.clk)
+    dut.ui_in.value = 1
+    paused = await toggles(200_000)
+    assert paused == 0, f"speaker toggled {paused} times while paused"
+    dut._log.info(f"speaker toggled {playing} times playing, {paused} paused")

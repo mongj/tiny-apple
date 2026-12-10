@@ -1,27 +1,30 @@
 # Tiny Tapeout project information
 project:
-  title: "lorem ipsum" # Project title
+  title: "Tiny Apple" # Project title
   author: "mongj" # Your name
   discord: "" # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description: "lorem ipsum dolor sit amet" # One line description of what your project does
+  description: "The whole Bad Apple!! song and video, stored in logic gates on one GF180 tile" # One line description of what your project does
   language: "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz: 25175000 # Clock frequency in Hz (or 0 if not applicable)
 
-  # How many tiles your design occupies? A single tile is about 167x108 uM.
-  tiles: "1x1" # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2 or 8x2
+  # How many tiles your design occupies? A single tile is about 340x160 µm.
+  # GF180 sizes for this shuttle: 1x1, 1x2, 2x1, 2x2, 3x1, 3x2, 3x4, 4x1, 4x2, 4x4, 4x6, 4x8.
+  tiles: "1x1"
 
   # Your top module name must start with "tt_um_". Make it unique by including your github username:
-  top_module: "tt_um_vga_example"
+  top_module: "tt_um_mongj_tiny_apple"
 
   # List your project's source files here. Source files must be in ./src and you must list each source file separately, one per line:
   source_files:
     - "project.v"
-    - "hvsync_generator.v"
+    - "song.v"
+    - "song_rom.v"
+    - "video_rom.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 pinout:
   # Inputs
-  ui[0]: ""
+  ui[0]: "pause"
   ui[1]: ""
   ui[2]: ""
   ui[3]: ""
@@ -47,8 +50,8 @@ pinout:
   uio[3]: ""
   uio[4]: ""
   uio[5]: ""
-  uio[6]: ""
-  uio[7]: ""
+  uio[6]: "audio (inverted)"
+  uio[7]: "audio"
 
 # Do not change!
 yaml_version: 6

@@ -1,317 +1,167 @@
 /*
- * Copyright (c) 2024 Ciro Cattuto
- * based on the VGA examples by Uri Shaked
- * and on tt07-conway-term (https://github.com/ccattuto/tt07-conway-term)
+ * Copyright (c) 2026 mongj
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Tiny Apple: the whole Bad Apple!! song and video from one GF180 1x1 tile,
+ * with no memory: both are stored as logic gates.
+ *
+ *   clk        25.175 MHz (VGA pixel clock)
+ *   ui[0]      pause (1 = freeze song and video, VGA keeps running)
+ *   uo[7:0]    Tiny VGA PMOD {HSYNC, B0, G0, R0, VSYNC, B1, G1, R1}
+ *   uio[7]     1-bit audio (TT Audio PMOD), uio[6] inverted copy
+ *
+ * Video: keyframes of 16x12 cells chosen at scene cuts by tools/gen_video_rom.py,
+ * shown with Scale2x/EPX corner rounding (32x24 effective, 20x20 px dots).
+ * The keyframe follows the song position (phrase, note), so music and
+ * picture cannot drift and the video needs no frame counter.
  */
 
 `default_nettype none
 
-module tt_um_vga_example(
-  input  wire [7:0] ui_in,    // Dedicated inputs
-  output wire [7:0] uo_out,   // Dedicated outputs
-  input  wire [7:0] uio_in,   // IOs: Input path
-  output wire [7:0] uio_out,  // IOs: Output path
-  output wire [7:0] uio_oe,   // IOs: Enable path (active high: 0=input, 1=output)
-  input  wire       ena,      // always 1 when the design is powered, so you can ignore it
-  input  wire       clk,      // clock
-  input  wire       rst_n     // reset_n - low to reset
+module tt_um_mongj_tiny_apple (
+    input  wire [7:0] ui_in,
+    output wire [7:0] uo_out,
+    input  wire [7:0] uio_in,
+    output wire [7:0] uio_out,
+    output wire [7:0] uio_oe,
+    input  wire       ena,
+    input  wire       clk,
+    input  wire       rst_n
 );
 
-// VGA signals
-wire hsync;
-wire vsync;
-wire [1:0] R;
-wire [1:0] G;
-wire [1:0] B;
-wire video_active;
-wire [9:0] pix_x;
-wire [9:0] pix_y;
+  wire rst   = ~rst_n;
+  wire pause = ui_in[0];
 
-// stops/starts simulation
-wire running;
-assign running = ~ui_in[0];
+  // ---------------------------------------------------------------- song --
+  // 25,175,000 / 2098 = 11,999.5 Hz song tick (same as the TT03 player).
+  reg  [11:0] song_div;
+  wire        song_ce = !pause && (song_div == 12'd2097);
 
-// randomizes board state
-wire randomize;
-assign randomize = ui_in[1];
-
-// TinyVGA PMOD
-assign uo_out = {hsync, B[0], G[0], R[0], vsync, B[1], G[1], R[1]};
-
-// Unused outputs assigned to 0.
-assign uio_out = 0;
-assign uio_oe  = 0;
-
-// Suppress unused signals warning
-wire _unused_ok = &{ena, ui_in, uio_in};
-
-hvsync_generator hvsync_gen(
-  .clk(clk),
-  .reset(~rst_n),
-  .hsync(hsync),
-  .vsync(vsync),
-  .display_on(video_active),
-  .hpos(pix_x),
-  .vpos(pix_y)
-);
-
-// high when the pixel belongs to the simulation rectangle
-wire frame_active;
-assign frame_active = (pix_x >= 64 && pix_x < 640-64 && pix_y >= 112 && pix_y < 480-112) ? 1 : 0;
-
-// look up into the 8x8 icon bitmap for live cells
-wire icon_pixel;
-assign icon_pixel = icon[pix_y[2:0]][pix_x[2:0]];
-
-// compute index into board state
-wire [10:0] cell_index;
-assign cell_index = (pix_y[7:3] << 6) | pix_x[8:3];
-
-// generate RGB signals
-assign R = (video_active & frame_active) ? {board_state[cell_index] & icon_pixel, 1'b1} : 2'b00;
-assign G = (video_active & frame_active) ? {board_state[cell_index] & icon_pixel, 1'b1} : 2'b00;
-assign B = 2'b01;
-  
-// clock
-localparam CLOCK_FREQ = 24000000;
-
-// reset
-wire boot_reset;
-assign boot_reset = ~rst_n;
-
-
-// ----------------- SIMULATION PARAMS -------------------------
-
-localparam logWIDTH = 6, logHEIGHT = 5;         // 64x32 board
-localparam UPDATE_INTERVAL = CLOCK_FREQ / 10;   // 5 Hz simulation update
-
-localparam WIDTH = 2 ** logWIDTH;
-localparam HEIGHT = 2 ** logHEIGHT;
-localparam BOARD_SIZE = WIDTH * HEIGHT;
-
-reg board_state [0:BOARD_SIZE-1];         // current state of the simulation
-reg board_state_next [0:BOARD_SIZE-1];    // next state of the simulation
-
-
-// ----------------- SIMULATION CONTROL LOGIC --------------------
-
-localparam ACTION_IDLE = 0, ACTION_UPDATE = 1, ACTION_COPY = 2, ACTION_INIT = 3;
-reg [2:0] action;
-reg action_init_complete, action_update_complete, action_copy_complete;
-
-reg [31:0] timer;
-
-always @(posedge clk) begin
-  if (boot_reset) begin
-    action <= ACTION_INIT;
-    timer <= 0;
-  end else begin
-    case (action)
-      // idle loop 
-      ACTION_IDLE: begin
-        if (running) begin // timer-based update trigger
-          if (timer < UPDATE_INTERVAL) begin
-            timer <= timer + 1;
-          end else if (~vsync) begin
-            timer <= 0;
-            action <= (~randomize) ? ACTION_UPDATE : ACTION_INIT;
-          end
-        end
-      end
-
-      // COPY -> (-> IDLE)
-      ACTION_COPY: begin
-        if (action_copy_complete)
-          action <= ACTION_IDLE;
-      end
-
-      // UPDATE -> COPY (-> IDLE)
-      ACTION_UPDATE: begin
-        if (action_update_complete)
-          action <= ACTION_COPY;
-      end
-
-      // RND -> IDLE
-      ACTION_INIT: begin
-        if (action_init_complete)
-          action <= ACTION_IDLE;
-      end
-
-      default: begin
-        action <= ACTION_IDLE;
-      end
-    endcase
+  always @(posedge clk) begin
+    if (rst)          song_div <= 12'd0;
+    else if (song_ce) song_div <= 12'd0;
+    else if (!pause)  song_div <= song_div + 12'd1;
   end
-end
 
+  wire       speaker;
+  wire [7:0] phrase;
+  wire [2:0] note;
 
-// ----------------- ACTION: RANDOMIZE SIMULATION STATE --------------------
+  bad_apple_song song_i (
+      .clk    (clk),
+      .rst    (rst),
+      .ce     (song_ce),
+      .speaker(speaker),
+      .phrase (phrase),
+      .note   (note)
+  );
 
-reg [logWIDTH+logHEIGHT-1:0] index2;
+  // ----------------------------------------------------------- VGA timing --
+  // 640x480 @ 60 Hz counted in 20-pixel cells so the picture address needs
+  // no divider: hx = xc*20 + xs (40 cells = 800), vy = yc*20 + ys (525 lines:
+  // 26 full cells and a last cell of 5 lines).
+  reg [4:0] xs;  // 0..19
+  reg [5:0] xc;  // 0..39
+  reg [4:0] ys;  // 0..19
+  reg [4:0] yc;  // 0..26
 
-always @(posedge clk) begin
-  if (boot_reset) begin
-    action_init_complete <= 0;
-    index2 <= 0;
-  end else if (action == ACTION_INIT && !action_init_complete) begin
-    board_state[index2] <= rng;
-    if (index2 < BOARD_SIZE - 1) begin
-      index2 <= index2 + 1;
-    end else  begin
-      index2 <= 0;
-      action_init_complete <= 1;
-    end
-  end else begin
-    action_init_complete <= 0;
-  end
-end
+  wire x_wrap    = (xs == 5'd19);
+  wire line_end  = x_wrap && (xc == 6'd39);
+  wire y_wrap    = (ys == 5'd19);
+  wire frame_end = (yc == 5'd26) && (ys == 5'd4);
 
-
-// ----------------- ACTION: COMPUTE SIMULATION'S NEXT STATE --------------------
-
-reg [logWIDTH+logHEIGHT-1:0] index3;    // index of cell being updated
-wire [logWIDTH-1:0] cell_x;             // x-coordinate (column) of cell being updated
-wire [logHEIGHT-1:0] cell_y;            // y coordinate (row) of cell being updated
-assign cell_x = index3[logWIDTH-1:0];
-assign cell_y = index3[logWIDTH+logHEIGHT-1:logWIDTH];
-
-reg [3:0] neigh_index;                  // index of neighboring cell (0 to 7)
-reg [3:0] num_neighbors;                // number of neighbors of current cell
-
-localparam HEIGHT_MASK = {logHEIGHT{1'b1}};
-localparam WIDTH_MASK = {logWIDTH{1'b1}};
-
-always @(posedge clk) begin
-  if (boot_reset) begin
-    action_update_complete <= 0;
-    index3 <= 0;
-    neigh_index <= 0;
-    num_neighbors <= 0;
-  end else if (action == ACTION_UPDATE && !action_update_complete) begin
-    // loop over the 8 neighbors of the current cell
-    case (neigh_index)
-      0: begin // (-1, +1)
-        num_neighbors <= num_neighbors + board_state[((cell_y + 1) & HEIGHT_MASK) << logWIDTH | ((cell_x - 1) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      1: begin // (0, +1)
-        num_neighbors <= num_neighbors + board_state[((cell_y + 1) & HEIGHT_MASK) << logWIDTH | ((cell_x + 0) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1; 
-      end
-
-      2: begin // (+1, +1)
-        num_neighbors <= num_neighbors + board_state[((cell_y + 1) & HEIGHT_MASK) << logWIDTH | ((cell_x + 1) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      3: begin // (-1, 0)
-        num_neighbors <= num_neighbors + board_state[((cell_y + 0) & HEIGHT_MASK) << logWIDTH | ((cell_x - 1) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      4: begin // (+1, 0)
-        num_neighbors <= num_neighbors + board_state[((cell_y + 0) & HEIGHT_MASK) << logWIDTH | ((cell_x + 1) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      5: begin // (-1, -1)
-        num_neighbors <= num_neighbors + board_state[((cell_y - 1) & HEIGHT_MASK) << logWIDTH | ((cell_x - 1) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      6: begin // (0, -1)
-        num_neighbors <= num_neighbors + board_state[((cell_y - 1) & HEIGHT_MASK) << logWIDTH | ((cell_x + 0) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      7: begin // (+1, -1)
-        num_neighbors <= num_neighbors + board_state[((cell_y - 1) & HEIGHT_MASK) << logWIDTH | ((cell_x + 1) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      // this state (neigh_index = 8) is used to compute the new state of the current cell
-      // according to the rules of Conway's Game of Life
-      8: begin
-        board_state_next[index3] <= (board_state[index3] && (num_neighbors == 2)) | (num_neighbors == 3);
-
-        neigh_index <= 0;
-        num_neighbors <= 0;
-
-        // advance to next cell to be updated, or terminate
-        if (index3 < BOARD_SIZE - 1) begin
-          index3 <= index3 + 1;
-        end else begin
-          index3 <= 0;
-          action_update_complete <= 1;
-        end
-      end
-
-      default: begin
-        neigh_index <= 0;
-      end
-    endcase
-  end else begin
-    action_update_complete <= 0;
-  end 
-end
-
-
-// --------------- ACTION: COPY NEW SIMULATION STATE OVER OLD ONE --------------------
-
-reg [logWIDTH+logHEIGHT-1:0] index4;
-
-always @(posedge clk) begin
-  if (boot_reset) begin
-    action_copy_complete <= 0;
-    index4 <= 0;
-  end else if (action == ACTION_COPY && !action_copy_complete) begin
-    board_state[index4] <= board_state_next[index4];
-    if (index4 < BOARD_SIZE - 1) begin
-      index4 <= index4 + 1;
+  always @(posedge clk) begin
+    if (rst) begin
+      xs <= 5'd0;
+      xc <= 6'd0;
+      ys <= 5'd0;
+      yc <= 5'd0;
     end else begin
-      index4 <= 0;
-      action_copy_complete <= 1;
+      xs <= x_wrap ? 5'd0 : xs + 5'd1;
+      if (x_wrap) xc <= line_end ? 6'd0 : xc + 6'd1;
+      if (line_end) begin
+        ys <= (y_wrap || frame_end) ? 5'd0 : ys + 5'd1;
+        if (frame_end)   yc <= 5'd0;
+        else if (y_wrap) yc <= yc + 5'd1;
+      end
     end
-  end else begin
-    action_copy_complete <= 0;
   end
-end
 
+  // hsync low for hx in [656, 752): cells 32.16 .. 37.12
+  wire hsync = !(((xc == 6'd32) && (xs >= 5'd16)) ||
+                 ((xc >= 6'd33) && (xc <= 6'd36)) ||
+                 ((xc == 6'd37) && (xs < 5'd12)));
+  // vsync low for vy in [490, 492): cell 24, lines 10 and 11
+  wire vsync   = !((yc == 5'd24) && (ys[4:1] == 4'd5));
+  wire visible = !xc[5] && (yc < 5'd24);
 
-// --------------- RNG --------------------
+  // ------------------------------------------------------------ keyframe --
+  // Keyframe counter: steps when the song reaches the position where the
+  // next keyframe starts, and restarts with the song (phrase 1, note 7 is the
+  // first position after reset and after every loop).
+  reg  [5:0]  kf;
+  wire [10:0] kf_next_pos;
 
-reg [15:0] lfsr_reg; // Internal LFSR register
-wire feedback;
-wire rng;
+  video_next next_i (.k(kf), .pos(kf_next_pos));
 
-// XOR the feedback taps; positions are 16, 14, 13, and 11
-assign feedback = lfsr_reg[15] ^ lfsr_reg[13] ^ lfsr_reg[12] ^ lfsr_reg[10];
-assign rng = lfsr_reg[0]; // Output the LSB of the LFSR
-
-always @(posedge clk) begin
-  if (boot_reset) begin
-    // Set to a non-zero seed value when reset
-    lfsr_reg <= 16'b0001; // Non-zero seed
-  end else begin
-    // Shift left by one, then bring in the new feedback bit
-    lfsr_reg <= {lfsr_reg[14:0], feedback};
+  always @(posedge clk) begin
+    if (rst || ({phrase, note} == {8'd1, 3'd7})) kf <= 6'd0;
+    else if ({phrase, note} == kf_next_pos)     kf <= kf + 6'd1;
   end
-end
 
-// --------------- ICON FOR LIVE CELL --------------------
+  // ------------------------------------------------------------ picture --
+  // Coarse cell (lx, row) is 40x40 px; each is split into 2x2 dots for EPX.
+  // EPX needs the cell row above or below as well as the current one. One
+  // 16-bit register holds the previous coarse row, and the ROM is addressed
+  // half a cell ahead, so the pair (register, ROM) is always (r, r+1):
+  //   top half of row r+1    : current = ROM (r+1), vertical neighbour = reg (r)
+  //   bottom half of row r   : current = reg (r),   vertical neighbour = ROM (r+1)
+  // The ROM address only changes at the end of a line.
+  wire [3:0] rom_row = (yc >= 5'd24) ? 4'd0 :
+                       (yc == 5'd23) ? 4'd11 : yc[4:1] + {3'd0, yc[0]};
+  wire [15:0] rom_bits;
 
-reg [7:0] icon[0:7];
-initial begin
-  icon[0] = 8'b00000000;
-  icon[1] = 8'b00111100;
-  icon[2] = 8'b01111110;
-  icon[3] = 8'b01111110;
-  icon[4] = 8'b01111110;
-  icon[5] = 8'b01111110;
-  icon[6] = 8'b00111100;
-  icon[7] = 8'b00000000;
-end
+  video_rom rom_i (
+      .k   (kf),
+      .row (rom_row),
+      .bits(rom_bits)
+  );
+
+  reg [15:0] prev_row;
+  always @(posedge clk) begin
+    // latch row r at the end of the top half of row r (and row 0 during vblank
+    // and reset, when the ROM is addressed at row 0)
+    if (rst || (line_end && ((y_wrap && !yc[0]) || frame_end))) prev_row <= rom_bits;
+  end
+
+  wire        y_half  = yc[0];
+  wire [15:0] cur_row = y_half ? prev_row : rom_bits;
+  wire [15:0] nb_row  = y_half ? rom_bits : prev_row;
+  wire [3:0]  lx      = xc[4:1];
+  wire        x_half  = xc[0];
+  wire [3:0]  nx      = x_half ? ((lx == 4'd15) ? lx : lx + 4'd1)
+                               : ((lx == 4'd0)  ? lx : lx - 4'd1);
+
+  wire c_px = cur_row[lx];
+  wire h_nb = cur_row[nx];
+  wire v_nb = nb_row[lx];
+  wire d_nb = nb_row[nx];
+  wire dot  = ((h_nb == v_nb) && (h_nb == d_nb)) ? h_nb : c_px;
+
+  // ------------------------------------------------------------- outputs --
+  reg px_o, hs_o, vs_o;
+  always @(posedge clk) begin
+    px_o <= visible && dot;
+    hs_o <= hsync;
+    vs_o <= vsync;
+  end
+
+  assign uo_out  = {hs_o, px_o, px_o, px_o, vs_o, px_o, px_o, px_o};
+  assign uio_out = {speaker, ~speaker, 6'b0};
+  assign uio_oe  = 8'b1100_0000;
+
+  wire _unused = &{ena, ui_in[7:1], uio_in, 1'b0};
 
 endmodule
+
+`default_nettype wire
