@@ -37,14 +37,20 @@ module hvsync_generator(clk, reset, hsync, vsync, display_on, hpos, vpos);
   parameter V_SYNC_END      = V_DISPLAY + V_BOTTOM + V_SYNC - 1;
   parameter V_MAX           = V_DISPLAY + V_TOP + V_BOTTOM + V_SYNC - 1;
 
-  wire hmaxxed = (hpos == H_MAX) || reset;	// set when hpos is maximum
-  wire vmaxxed = (vpos == V_MAX) || reset;	// set when vpos is maximum
-  
+  wire hmaxxed = (hpos == H_MAX);	// set when hpos is maximum
+  wire vmaxxed = (vpos == V_MAX);	// set when vpos is maximum
+
+  // Reset is kept as an explicit, dominant branch (rather than folded into
+  // hmaxxed/vmaxxed) so the synthesized netlist clears the counters even
+  // when they start out as X in gate-level simulation.
+
   // horizontal position counter
   always @(posedge clk)
   begin
     hsync <= ~(hpos>=H_SYNC_START && hpos<=H_SYNC_END);
-    if(hmaxxed)
+    if (reset)
+      hpos <= 0;
+    else if (hmaxxed)
       hpos <= 0;
     else
       hpos <= hpos + 1;
@@ -54,7 +60,9 @@ module hvsync_generator(clk, reset, hsync, vsync, display_on, hpos, vpos);
   always @(posedge clk)
   begin
     vsync <= ~(vpos>=V_SYNC_START && vpos<=V_SYNC_END);
-    if(hmaxxed)
+    if (reset)
+      vpos <= 0;
+    else if (hmaxxed)
       if (vmaxxed)
         vpos <= 0;
       else

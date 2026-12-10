@@ -1,127 +1,134 @@
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
+from cocotb.triggers import ClockCycles, FallingEdge
 
-import os
-import glob
-import itertools
-from PIL import Image, ImageChops
+# VGA timing (matches hvsync_generator.v)
+H_DISPLAY, H_FRONT, H_SYNC, H_BACK = 640, 16, 96, 48
+V_DISPLAY, V_FRONT, V_SYNC, V_BACK = 480, 10, 2, 33
+H_TOTAL = H_DISPLAY + H_FRONT + H_SYNC + H_BACK
+V_TOTAL = V_DISPLAY + V_FRONT + V_SYNC + V_BACK
+FRAME = H_TOTAL * V_TOTAL
+
+# Board geometry (matches project.v)
+COLS, ROWS = 16, 8
+CELL = 32
+X0, Y0 = 64, 128
 
 
-@cocotb.test()
-async def test_project(dut):
+def life(board):
+    """One Game of Life step on a COLS x ROWS torus (board[row][col])."""
+    nxt = [[0] * COLS for _ in range(ROWS)]
+    for r in range(ROWS):
+        for c in range(COLS):
+            n = sum(
+                board[(r + dr) % ROWS][(c + dc) % COLS]
+                for dr in (-1, 0, 1)
+                for dc in (-1, 0, 1)
+                if dr or dc
+            )
+            nxt[r][c] = 1 if n == 3 or (board[r][c] and n == 2) else 0
+    return nxt
 
-    # Set clock period to 40 ns (25 MHz)
-    CLOCK_PERIOD = 40
 
-    # Set VGA timing parameters matching hvsync_generator.v
-    H_DISPLAY = 640
-    H_FRONT   =  16
-    H_SYNC    =  96
-    H_BACK    =  48
-    V_DISPLAY = 480
-    V_FRONT   =  10
-    V_SYNC    =   2
-    V_BACK    =  33
+def fmt(board):
+    return "\n".join("".join("#" if v else "." for v in row) for row in board)
 
-    # Number of frames to capture
-    CAPTURE_FRAMES = 3
 
-    # Derived constants
-    H_SYNC_START = H_DISPLAY + H_FRONT
-    H_SYNC_END = H_SYNC_START + H_SYNC
-    H_TOTAL = H_SYNC_END + H_BACK
-    V_SYNC_START = V_DISPLAY + V_FRONT
-    V_SYNC_END = V_SYNC_START + V_SYNC
-    V_TOTAL = V_SYNC_END + V_BACK
+class Vga:
+    """Tracks the beam position (cycles since reset release) and samples pixels."""
 
-    # Palette mapping uo_out values to RGB color
-    # uo_out = {hsync, B[0], G[0], R[0], vsync, B[1], G[1], R[1]}
-    palette = [bytes(3)] * 256
-    for r1, r0, g1, g0, b1, b0 in itertools.product(range(2), repeat=6):
-        red = 170*r1 + 85*r0
-        green = 170*g1 + 85*g0
-        blue = 170*b1 + 85*b0
-        color_index = b0<<6|g0<<5|r0<<4|b1<<2|g1<<1|r1<<0
-        for sync_bits in (0x00, 0x08, 0x80, 0x88):
-            palette[color_index | sync_bits] = bytes((red, green, blue))
+    def __init__(self, dut):
+        self.dut = dut
+        self.t = 0
 
-    # Set up the clock
-    clock = Clock(dut.clk, CLOCK_PERIOD, unit="ns")
-    cocotb.start_soon(clock.start())
+    async def goto(self, t):
+        assert t >= self.t
+        if t > self.t:
+            await ClockCycles(self.dut.clk, t - self.t)
+            self.t = t
+        await FallingEdge(self.dut.clk)  # sample mid-cycle
 
-    # Reset the design
+    async def sample(self, frame, x, y):
+        await self.goto(frame * FRAME + y * H_TOTAL + x)
+        return self.dut.uo_out.value
+
+    async def read_board(self, frame):
+        board = []
+        for r in range(ROWS):
+            y = Y0 + r * CELL + CELL // 2
+            row = []
+            for c in range(COLS):
+                x = X0 + c * CELL + CELL // 2
+                v = await self.sample(frame, x, y)
+                # live cell: R1=G1=1 ; dead cell: R1=G1=0 ; R0=G0=B0=1 inside the board
+                assert v[4] == 1 and v[5] == 1 and v[6] == 1, f"bad board colour {v}"
+                assert v[0] == v[1] and v[2] == 0, f"bad cell colour {v}"
+                row.append(int(v[0]))
+            board.append(row)
+        return board
+
+
+async def start(dut, ui=0):
+    cocotb.start_soon(Clock(dut.clk, 40, unit="ns").start())
     dut.ena.value = 1
-    dut.ui_in.value = 0
+    dut.ui_in.value = ui
     dut.uio_in.value = 0
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 10)
     dut.rst_n.value = 1
-    await ClockCycles(dut.clk, 2)
-
-    # Define some functions for capturing lines & frames
-
-    async def check_line(expected_vsync):
-        for i in range(H_TOTAL):
-            hsync = int(dut.uo_out.value[7])
-            vsync = int(dut.uo_out.value[3])
-            assert hsync == (0 if H_SYNC_START <= i < H_SYNC_END else 1), "Unexpected hsync pattern"
-            assert vsync == expected_vsync, "Unexpected vsync pattern"
-            await ClockCycles(dut.clk, 1)
-
-    async def capture_line(framebuffer, offset):
-        for i in range(H_TOTAL):
-            hsync = int(dut.uo_out.value[7])
-            vsync = int(dut.uo_out.value[3])
-            assert hsync == (0 if H_SYNC_START <= i < H_SYNC_END else 1), "Unexpected hsync pattern"
-            assert vsync == 1, "Unexpected vsync pattern"
-            if i < H_DISPLAY:
-                framebuffer[offset+3*i:offset+3*i+3] = palette[int(dut.uo_out.value)]
-            await ClockCycles(dut.clk, 1)
-
-    async def skip_frame(frame_num):
-        dut._log.info(f"Skipping frame {frame_num}")
-        await ClockCycles(dut.clk, H_TOTAL*V_TOTAL)
-
-    async def capture_frame(frame_num, check_sync=True):
-        framebuffer = bytearray(V_DISPLAY*H_DISPLAY*3)
-        for j in range(V_DISPLAY):
-            dut._log.info(f"Frame {frame_num}, line {j} (display)")
-            line = await capture_line(framebuffer, 3*j*H_DISPLAY)
-        if check_sync:
-            for j in range(j, j+V_FRONT):
-                dut._log.info(f"Frame {frame_num}, line {j} (front porch)")
-                await check_line(1)
-            for j in range(j, j+V_SYNC):
-                dut._log.info(f"Frame {frame_num}, line {j} (sync pulse)")
-                await check_line(0)
-            for j in range(j, j+V_BACK):
-                dut._log.info(f"Frame {frame_num}, line {j} (back porch)")
-                await check_line(1)
-        else:
-            dut._log.info(f"Frame {frame_num}, skipping non-display lines")
-            await ClockCycles(dut.clk, H_TOTAL*(V_TOTAL-V_DISPLAY))
-        frame = Image.frombytes('RGB', (H_DISPLAY, V_DISPLAY), bytes(framebuffer))
-        return frame
-
-    # Start capturing
-
-    os.makedirs("output", exist_ok=True)
-
-    for i in range(CAPTURE_FRAMES):
-        frame = await capture_frame(i)
-        frame.save(f"output/frame{i}.png")
+    return Vga(dut)
 
 
 @cocotb.test()
-async def compare_reference(dut):
+async def test_sync(dut):
+    vga = await start(dut)
+    # hsync/vsync are registered one clock after hpos/vpos
+    for x in range(H_TOTAL):
+        v = await vga.sample(0, (x + 1) % H_TOTAL, 0 if x + 1 < H_TOTAL else 1)
+        expected = 0 if H_DISPLAY + H_FRONT <= x < H_DISPLAY + H_FRONT + H_SYNC else 1
+        assert v[7] == expected, f"hsync wrong at x={x}"
+    for y in (V_DISPLAY + V_FRONT - 1, V_DISPLAY + V_FRONT, V_DISPLAY + V_FRONT + V_SYNC - 1,
+              V_DISPLAY + V_FRONT + V_SYNC):
+        v = await vga.sample(0, 1, y)
+        expected = 0 if V_DISPLAY + V_FRONT <= y < V_DISPLAY + V_FRONT + V_SYNC else 1
+        assert v[3] == expected, f"vsync wrong at y={y}"
+    # outside the board area the screen is blank (only blue LSB)
+    v = await vga.sample(1, 10, 10)
+    assert int(v) & 0x77 == 0x40, f"border colour {v}"
 
-    for img in glob.glob("output/frame*.png"):
-        basename = img.removeprefix("output/")
-        dut._log.info(f"Comparing {basename} to reference image")
-        frame = Image.open(img)
-        ref = Image.open(f"reference/{basename}")
-        diff = ImageChops.difference(frame, ref)
-        if diff.getbbox() is not None:
-            diff.save(f"output/diff_{basename}")
-            assert False, f"Rendered {basename} differs from reference image"
+
+@cocotb.test()
+async def test_life(dut):
+    vga = await start(dut, ui=0b100)  # fast mode: one generation per frame
+    boards = [await vga.read_board(f) for f in range(1, 7)]
+    dut._log.info("initial board:\n" + fmt(boards[0]))
+    assert 10 < sum(map(sum, boards[0])) < COLS * ROWS - 10, "seed board looks degenerate"
+    for i in range(1, len(boards)):
+        dut._log.info(f"generation {i}:\n" + fmt(boards[i]))
+        assert boards[i] == life(boards[i - 1]), f"generation {i} does not follow Life rules"
+
+
+@cocotb.test()
+async def test_pause_and_randomize(dut):
+    vga = await start(dut, ui=0b101)  # paused, fast
+    b1 = await vga.read_board(1)
+    b2 = await vga.read_board(2)
+    assert b1 == b2, "board changed while paused"
+    dut.ui_in.value = 0b110  # running, fast, randomize
+    b3 = await vga.read_board(3)
+    b4 = await vga.read_board(4)
+    assert b3 != b2 and b4 != b3, "randomize did not re-seed the board"
+    dut.ui_in.value = 0b100
+    b5 = await vga.read_board(5)
+    b6 = await vga.read_board(6)
+    assert b6 == life(b5)
+
+
+@cocotb.test()
+async def test_slow_mode(dut):
+    vga = await start(dut, ui=0)  # normal speed: one generation every 6 frames
+    b1 = await vga.read_board(1)
+    b6 = await vga.read_board(6)
+    b7 = await vga.read_board(7)
+    assert b1 == b6, "board changed before 6 frames elapsed"
+    assert b7 == life(b6), "slow-mode generation does not follow Life rules"

@@ -3,6 +3,13 @@
  * based on the VGA examples by Uri Shaked
  * and on tt07-conway-term (https://github.com/ccattuto/tt07-conway-term)
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Area-optimised rewrite to fit a single GF180 tile:
+ *   - 16x8 toroidal board held in ONE shift ring that rotates every clock
+ *     (no per-cell write-enable muxes, no second "next state" array)
+ *   - the next generation is computed in a single N-clock pass; a short
+ *     delay line of recently emitted (old) cells provides the 3x3 window
+ *   - one N:1 mux reads the ring for display
  */
 
 `default_nettype none
@@ -18,37 +25,41 @@ module tt_um_vga_example(
   input  wire       rst_n     // reset_n - low to reset
 );
 
-// VGA signals
-wire hsync;
-wire vsync;
-wire [1:0] R;
-wire [1:0] G;
-wire [1:0] B;
-wire video_active;
-wire [9:0] pix_x;
-wire [9:0] pix_y;
+// ----------------- PARAMETERS -------------------------
 
-// stops/starts simulation
-wire running;
-assign running = ~ui_in[0];
+// Board is COLS x ROWS, stored column-major: cell index = col * ROWS + row,
+// so the storage stride is S = ROWS.
+localparam logCOLS = 4, logROWS = 3;          // 16 x 8 board
+localparam logN    = logCOLS + logROWS;
+localparam N       = 1 << logN;
+localparam S       = 1 << logROWS;
+localparam F       = 2*S - 1;                 // max forward neighbour offset
+localparam WLEN    = 2*F + 1;                 // window covers offsets -F..+F
 
-// randomizes board state
-wire randomize;
-assign randomize = ui_in[1];
+localparam FRAMES_PER_GEN = 6;                // 60 Hz / 6 = 10 generations per second
+localparam GEN_LINE       = 490;              // vblank line on which a generation pass runs
+
+// ----------------- IO -------------------------
+
+wire running   = ~ui_in[0];   // ui[0]: pause
+wire randomize =  ui_in[1];   // ui[1]: re-seed the board on the next generation
+wire fast      =  ui_in[2];   // ui[2]: one generation per frame
+
+wire hsync, vsync, video_active;
+wire [9:0] pix_x, pix_y;
+wire [1:0] R, G, Bl;
 
 // TinyVGA PMOD
-assign uo_out = {hsync, B[0], G[0], R[0], vsync, B[1], G[1], R[1]};
-
-// Unused outputs assigned to 0.
+assign uo_out  = {hsync, Bl[0], G[0], R[0], vsync, Bl[1], G[1], R[1]};
 assign uio_out = 0;
 assign uio_oe  = 0;
+wire _unused_ok = &{ena, ui_in[7:3], uio_in};
 
-// Suppress unused signals warning
-wire _unused_ok = &{ena, ui_in, uio_in};
+wire reset = ~rst_n;
 
 hvsync_generator hvsync_gen(
   .clk(clk),
-  .reset(~rst_n),
+  .reset(reset),
   .hsync(hsync),
   .vsync(vsync),
   .display_on(video_active),
@@ -56,262 +67,121 @@ hvsync_generator hvsync_gen(
   .vpos(pix_y)
 );
 
-// high when the pixel belongs to the simulation rectangle
-wire frame_active;
-assign frame_active = (pix_x >= 64 && pix_x < 640-64 && pix_y >= 112 && pix_y < 480-112) ? 1 : 0;
+// ----------------- BOARD STORAGE -------------------------
+//
+// ring[k] holds "slot" (k + t) mod N at time t; the ring rotates every clock.
+// Cell c lives in slot (c + off) mod N. We track e = (t - off) mod N, so
+// cell c is currently in ring[(c - e) mod N].
 
-// look up into the 8x8 icon bitmap for live cells
-wire icon_pixel;
-assign icon_pixel = icon[pix_y[2:0]][pix_x[2:0]];
+reg [N-1:0]    ring;
+reg [WLEN-1:0] win;           // win[j] = value emitted from ring[0] j+1 clocks ago
+reg [logN-1:0] e;
 
-// compute index into board state
-wire [10:0] cell_index;
-assign cell_index = (pix_y[7:3] << 6) | pix_x[8:3];
-
-// generate RGB signals
-assign R = (video_active & frame_active) ? {board_state[cell_index] & icon_pixel, 1'b1} : 2'b00;
-assign G = (video_active & frame_active) ? {board_state[cell_index] & icon_pixel, 1'b1} : 2'b00;
-assign B = 2'b01;
-  
-// clock
-localparam CLOCK_FREQ = 24000000;
-
-// reset
-wire boot_reset;
-assign boot_reset = ~rst_n;
-
-
-// ----------------- SIMULATION PARAMS -------------------------
-
-localparam logWIDTH = 6, logHEIGHT = 5;         // 64x32 board
-localparam UPDATE_INTERVAL = CLOCK_FREQ / 10;   // 5 Hz simulation update
-
-localparam WIDTH = 2 ** logWIDTH;
-localparam HEIGHT = 2 ** logHEIGHT;
-localparam BOARD_SIZE = WIDTH * HEIGHT;
-
-reg board_state [0:BOARD_SIZE-1];         // current state of the simulation
-reg board_state_next [0:BOARD_SIZE-1];    // next state of the simulation
-
-
-// ----------------- SIMULATION CONTROL LOGIC --------------------
-
-localparam ACTION_IDLE = 0, ACTION_UPDATE = 1, ACTION_COPY = 2, ACTION_INIT = 3;
-reg [2:0] action;
-reg action_init_complete, action_update_complete, action_copy_complete;
-
-reg [31:0] timer;
+wire head = ring[0];
+wire ring_in;
 
 always @(posedge clk) begin
-  if (boot_reset) begin
-    action <= ACTION_INIT;
-    timer <= 0;
-  end else begin
-    case (action)
-      // idle loop 
-      ACTION_IDLE: begin
-        if (running) begin // timer-based update trigger
-          if (timer < UPDATE_INTERVAL) begin
-            timer <= timer + 1;
-          end else if (~vsync) begin
-            timer <= 0;
-            action <= (~randomize) ? ACTION_UPDATE : ACTION_INIT;
-          end
-        end
-      end
-
-      // COPY -> (-> IDLE)
-      ACTION_COPY: begin
-        if (action_copy_complete)
-          action <= ACTION_IDLE;
-      end
-
-      // UPDATE -> COPY (-> IDLE)
-      ACTION_UPDATE: begin
-        if (action_update_complete)
-          action <= ACTION_COPY;
-      end
-
-      // RND -> IDLE
-      ACTION_INIT: begin
-        if (action_init_complete)
-          action <= ACTION_IDLE;
-      end
-
-      default: begin
-        action <= ACTION_IDLE;
-      end
-    endcase
-  end
+  ring <= {ring_in, ring[N-1:1]};
+  win  <= {win[WLEN-2:0], head};
 end
 
+// ----------------- GENERATION CONTROL -------------------------
 
-// ----------------- ACTION: RANDOMIZE SIMULATION STATE --------------------
+reg [2:0] frame_cnt;
+reg       seed;               // pending randomisation (set by reset)
+reg       pass_go;            // a pass runs on the next GEN_LINE
+reg       pass_rnd;           // that pass writes random cells
 
-reg [logWIDTH+logHEIGHT-1:0] index2;
+// The pass decision is latched one line ahead so it is stable for the whole pass.
+wire arm_line  = (pix_y == GEN_LINE - 1) & (pix_x == 0);
+wire gen_due   = fast | (frame_cnt == 0);
+wire do_pass   = (pix_y == GEN_LINE) & pass_go;
+wire in_pass   = do_pass & (pix_x < N);
+wire pass_last = do_pass & (pix_x == N - 1);
 
 always @(posedge clk) begin
-  if (boot_reset) begin
-    action_init_complete <= 0;
-    index2 <= 0;
-  end else if (action == ACTION_INIT && !action_init_complete) begin
-    board_state[index2] <= rng;
-    if (index2 < BOARD_SIZE - 1) begin
-      index2 <= index2 + 1;
-    end else  begin
-      index2 <= 0;
-      action_init_complete <= 1;
+  if (reset) begin
+    frame_cnt <= 0;
+    seed      <= 1;
+    pass_go   <= 0;
+    pass_rnd  <= 0;
+    e         <= 0;
+  end else begin
+    if (arm_line) begin
+      pass_go  <= seed | (running & gen_due);
+      pass_rnd <= seed | randomize;
+      if (running)
+        frame_cnt <= (frame_cnt == FRAMES_PER_GEN - 1) ? 3'd0 : frame_cnt + 3'd1;
     end
-  end else begin
-    action_init_complete <= 0;
+    if (pass_last)
+      seed <= 0;
+    // ring slot t gets the new value of the cell emitted F+1 clocks earlier,
+    // so each pass moves the board forward by F+1 = 2S slots.
+    e <= pass_last ? e + 1'b1 - 2*S : e + 1'b1;
   end
 end
 
+// ----------------- RNG -------------------------
 
-// ----------------- ACTION: COMPUTE SIMULATION'S NEXT STATE --------------------
-
-reg [logWIDTH+logHEIGHT-1:0] index3;    // index of cell being updated
-wire [logWIDTH-1:0] cell_x;             // x-coordinate (column) of cell being updated
-wire [logHEIGHT-1:0] cell_y;            // y coordinate (row) of cell being updated
-assign cell_x = index3[logWIDTH-1:0];
-assign cell_y = index3[logWIDTH+logHEIGHT-1:logWIDTH];
-
-reg [3:0] neigh_index;                  // index of neighboring cell (0 to 7)
-reg [3:0] num_neighbors;                // number of neighbors of current cell
-
-localparam HEIGHT_MASK = {logHEIGHT{1'b1}};
-localparam WIDTH_MASK = {logWIDTH{1'b1}};
+reg [15:0] lfsr;
+wire rng = lfsr[0];
 
 always @(posedge clk) begin
-  if (boot_reset) begin
-    action_update_complete <= 0;
-    index3 <= 0;
-    neigh_index <= 0;
-    num_neighbors <= 0;
-  end else if (action == ACTION_UPDATE && !action_update_complete) begin
-    // loop over the 8 neighbors of the current cell
-    case (neigh_index)
-      0: begin // (-1, +1)
-        num_neighbors <= num_neighbors + board_state[((cell_y + 1) & HEIGHT_MASK) << logWIDTH | ((cell_x - 1) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      1: begin // (0, +1)
-        num_neighbors <= num_neighbors + board_state[((cell_y + 1) & HEIGHT_MASK) << logWIDTH | ((cell_x + 0) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1; 
-      end
-
-      2: begin // (+1, +1)
-        num_neighbors <= num_neighbors + board_state[((cell_y + 1) & HEIGHT_MASK) << logWIDTH | ((cell_x + 1) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      3: begin // (-1, 0)
-        num_neighbors <= num_neighbors + board_state[((cell_y + 0) & HEIGHT_MASK) << logWIDTH | ((cell_x - 1) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      4: begin // (+1, 0)
-        num_neighbors <= num_neighbors + board_state[((cell_y + 0) & HEIGHT_MASK) << logWIDTH | ((cell_x + 1) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      5: begin // (-1, -1)
-        num_neighbors <= num_neighbors + board_state[((cell_y - 1) & HEIGHT_MASK) << logWIDTH | ((cell_x - 1) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      6: begin // (0, -1)
-        num_neighbors <= num_neighbors + board_state[((cell_y - 1) & HEIGHT_MASK) << logWIDTH | ((cell_x + 0) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      7: begin // (+1, -1)
-        num_neighbors <= num_neighbors + board_state[((cell_y - 1) & HEIGHT_MASK) << logWIDTH | ((cell_x + 1) & WIDTH_MASK)];
-        neigh_index <= neigh_index + 1;
-      end
-
-      // this state (neigh_index = 8) is used to compute the new state of the current cell
-      // according to the rules of Conway's Game of Life
-      8: begin
-        board_state_next[index3] <= (board_state[index3] && (num_neighbors == 2)) | (num_neighbors == 3);
-
-        neigh_index <= 0;
-        num_neighbors <= 0;
-
-        // advance to next cell to be updated, or terminate
-        if (index3 < BOARD_SIZE - 1) begin
-          index3 <= index3 + 1;
-        end else begin
-          index3 <= 0;
-          action_update_complete <= 1;
-        end
-      end
-
-      default: begin
-        neigh_index <= 0;
-      end
-    endcase
-  end else begin
-    action_update_complete <= 0;
-  end 
+  if (reset)
+    lfsr <= 16'h0001;
+  else
+    lfsr <= {lfsr[14:0], lfsr[15] ^ lfsr[13] ^ lfsr[12] ^ lfsr[10]};
 end
 
+// ----------------- NEXT STATE (Conway rules) -------------------------
+//
+// During a pass the centre cell is win[F] = cell (e - 2S), so its row is
+// e mod S. Cell (centre + o) is win[F - o]. Rows wrap inside each column;
+// columns wrap through the ring.
 
-// --------------- ACTION: COPY NEW SIMULATION STATE OVER OLD ONE --------------------
+wire [logROWS-1:0] crow = e[logROWS-1:0];
+wire top = (crow == 0);
+wire bot = (crow == S - 1);
 
-reg [logWIDTH+logHEIGHT-1:0] index4;
+wire n_l  = win[F + S];
+wire n_r  = win[F - S];
+wire n_u  = top ? win[F - (S - 1)]     : win[F + 1];
+wire n_d  = bot ? win[F + (S - 1)]     : win[F - 1];
+wire n_lu = top ? win[F + S - (S - 1)] : win[F + S + 1];
+wire n_ld = bot ? win[F + S + (S - 1)] : win[F + S - 1];
+wire n_ru = top ? win[F - S - (S - 1)] : win[F - S + 1];
+wire n_rd = bot ? win[F - S + (S - 1)] : win[F - S - 1];
 
-always @(posedge clk) begin
-  if (boot_reset) begin
-    action_copy_complete <= 0;
-    index4 <= 0;
-  end else if (action == ACTION_COPY && !action_copy_complete) begin
-    board_state[index4] <= board_state_next[index4];
-    if (index4 < BOARD_SIZE - 1) begin
-      index4 <= index4 + 1;
-    end else begin
-      index4 <= 0;
-      action_copy_complete <= 1;
-    end
-  end else begin
-    action_copy_complete <= 0;
-  end
-end
+wire [3:0] neighbours = {3'b0, n_l} + n_r + n_u + n_d + n_lu + n_ld + n_ru + n_rd;
+wire alive     = win[F];
+wire next_cell = (neighbours == 3) | (alive & (neighbours == 2));
 
+assign ring_in = in_pass ? (pass_rnd ? rng : next_cell) : head;
 
-// --------------- RNG --------------------
+// ----------------- DISPLAY -------------------------
+//
+// 32x32 pixel cells, board area x = 64..575, y = 128..383
 
-reg [15:0] lfsr_reg; // Internal LFSR register
-wire feedback;
-wire rng;
+wire frame_active = (pix_x >= 64) && (pix_x < 576) && (pix_y >= 128) && (pix_y < 384);
 
-// XOR the feedback taps; positions are 16, 14, 13, and 11
-assign feedback = lfsr_reg[15] ^ lfsr_reg[13] ^ lfsr_reg[12] ^ lfsr_reg[10];
-assign rng = lfsr_reg[0]; // Output the LSB of the LFSR
+wire [logCOLS-1:0] col  = pix_x[8:5] - 4'd2;
+wire [logROWS-1:0] row  = {~pix_y[7], pix_y[6:5]};
+wire [logN-1:0]    pidx = {col, row} - e;
+wire cell_alive = ring[pidx];
 
-always @(posedge clk) begin
-  if (boot_reset) begin
-    // Set to a non-zero seed value when reset
-    lfsr_reg <= 16'b0001; // Non-zero seed
-  end else begin
-    // Shift left by one, then bring in the new feedback bit
-    lfsr_reg <= {lfsr_reg[14:0], feedback};
-  end
-end
+// round "live cell" icon: 8x8 bitmap scaled x4
+wire [2:0] ix = pix_x[4:2];
+wire [2:0] iy = pix_y[4:2];
+wire ix_in  = (ix != 0) && (ix != 7);
+wire iy_in  = (iy != 0) && (iy != 7);
+wire corner = (ix == 1 || ix == 6) && (iy == 1 || iy == 6);
+wire icon_pixel = ix_in & iy_in & ~corner;
 
-// --------------- ICON FOR LIVE CELL --------------------
+wire lit = video_active & frame_active;
+wire on  = cell_alive & icon_pixel;
 
-reg [7:0] icon[0:7];
-initial begin
-  icon[0] = 8'b00000000;
-  icon[1] = 8'b00111100;
-  icon[2] = 8'b01111110;
-  icon[3] = 8'b01111110;
-  icon[4] = 8'b01111110;
-  icon[5] = 8'b01111110;
-  icon[6] = 8'b00111100;
-  icon[7] = 8'b00000000;
-end
+assign R  = lit ? {on, 1'b1} : 2'b00;
+assign G  = lit ? {on, 1'b1} : 2'b00;
+assign Bl = 2'b01;
 
 endmodule
