@@ -41,7 +41,7 @@ def check(netlist, clip):
     w, h = clip["cells_w"], clip["cells_h"]
     tb = f"""
 module check;
-  reg [{kf_bits - 1}:0] k; reg [3:0] row;
+  reg [{kf_bits - 1}:0] k; reg [{clip['row_bits'] - 1}:0] row;
   wire [{w - 1}:0] t_bits, g_bits; wire [{hold_bits - 1}:0] t_hold, g_hold; wire t_last, g_last;
   table_video_rom  tr(.k(k), .row(row), .bits(t_bits));
   video_rom        gr(.k(k), .row(row), .bits(g_bits));

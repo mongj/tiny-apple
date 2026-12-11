@@ -13,8 +13,8 @@
 
   "//": "PL_TARGET_DENSITY_PCT - You can increase this if Global Placement fails with error GPL-0302.",
   "//": "Users have reported that values up to 80 worked well for them.",
-  "//": "84 here. Which density routes cleanly is close to luck at this fill: for this design 80 and 82 left violations.",
-  "PL_TARGET_DENSITY_PCT": 84,
+  "//": "74 here, on the 1x2 tile (the 1x1 versions of this design routed only at 82-84).",
+  "PL_TARGET_DENSITY_PCT": 74,
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz. This design runs at 25.175 MHz (VGA).",

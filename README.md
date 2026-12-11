@@ -2,11 +2,11 @@
 
 # Tiny Apple
 
-The start of the first verse of *Bad Apple!!* (0:55.0 to 1:10.0), song and shadow-art video, on a VGA monitor from one 1x1 Tiny Tapeout tile on GF180. There is no memory: the melody and all 64 pictures are logic gates.
+The start of the first verse of *Bad Apple!!* (0:55.0 to 1:10.0), song and shadow-art video, on a VGA monitor from a 1x2 Tiny Tapeout tile on GF180. There is no memory: the melody and all 128 pictures are logic gates.
 
 ![Source (left) and chip output (right)](docs/preview.gif)
 
-- Video: 64 keyframes of 20x15 cells, smoothed with Scale2x to 40x30 and shown at 640x480 / 60 Hz on a Tiny VGA PMOD. When each appears and what it shows are optimised against the source frames: on average 6.8% of the screen differs from the source, and never more than 13.3%.
+- Video: 128 keyframes of 20x15 cells, smoothed with Scale2x to 40x30 and shown at 640x480 / 60 Hz on a Tiny VGA PMOD. When each appears and what it shows are optimised against the source frames: on average 6.2% of the screen differs from the source, and never more than 12.4%.
 - Song: the TT03 Bad Apple player, bit-exact over the clip, on `uio[7]` (inverted copy on `uio[6]`). Song and video share one time base and stop together after 15 s.
 - Clock 25.175 MHz. `ui[0]` pauses both; reset plays the clip again.
 

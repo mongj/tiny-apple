@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Tiny Apple: the start of the first verse of Bad Apple!!, song and video,
- * from one GF180 1x1 tile with no memory: both are stored as logic gates.
+ * from one GF180 1x2 tile with no memory: both are stored as logic gates.
  *
  *   clk        25.175 MHz (VGA pixel clock)
  *   ui[0]      pause (1 = freeze song and video, VGA keeps running)
@@ -115,7 +115,7 @@ module tt_um_mongj_tiny_apple (
   // the start of vertical blanking (end of line 479), so a new keyframe is in
   // place before the next frame's first row is latched. Keyframe kf is shown
   // for hold(kf) + 1 video frames; after the last one the clip is done.
-  localparam KF_BITS   = 6;  // tools/gen_clip.py checks both
+  localparam KF_BITS   = 7;  // tools/gen_clip.py checks both
   localparam HOLD_BITS = 5;
 
   reg                  vid_half;  // second VGA frame of the video frame

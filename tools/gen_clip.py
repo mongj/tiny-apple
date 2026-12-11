@@ -45,7 +45,7 @@ the song from tick 400 times the first frame, exactly in step.
 
 Needs iverilog (to read the full song tables in tools/song_rom_full.v).
 
-    python3 tools/gen_clip.py --frames badapple80x60.bin --start 55 --end 70 --keyframes 64 --margin 12 --threshold 0.14
+    python3 tools/gen_clip.py --frames badapple80x60.bin --start 55 --end 70 --keyframes 128 --margin 1000 --threshold 0.14
 """
 import argparse
 import json
@@ -59,6 +59,7 @@ import numpy as np
 from gen_video_rom import HERE, ROOT, VIDEO_FPS, load_frames, scale2x
 
 W, H = 20, 15            # stored cells; the chip draws 2W x 2H dots
+ROW_BITS = max(1, (H - 1).bit_length())
 TICKS_PER_FRAME = 400
 
 
@@ -365,11 +366,11 @@ def write_video_rom(path, cells, holds, info):
         L.append(f"      {KF_BITS}'d{k}: hold = {HOLD_BITS}'d{h - 1};")
     L += [f"      default: hold = {HOLD_BITS}'bx;  // never addressed: the counter stops at the last keyframe",
           "    endcase", "  end", "endmodule", "",
-          f"// Keyframe rows: bit i is cell column i, 1 = white. Rows {H}-15 and keyframes",
+          f"// Keyframe rows: bit i is cell column i, 1 = white. Rows {H} and up and keyframes",
           "// past the last are never addressed: x (don't care) lets synthesis share more logic.",
           "module video_rom (",
           f"    input  wire [{KF_BITS - 1}:0] k,",
-          "    input  wire [3:0]  row,",
+          f"    input  wire [{ROW_BITS - 1}:0]  row,",
           f"    output reg  [{W - 1}:0] bits",
           ");",
           "  always @(*) begin",
@@ -377,7 +378,7 @@ def write_video_rom(path, cells, holds, info):
     for k, c in enumerate(cells):
         for y in range(H):
             v = int("".join(str(int(x)) for x in c[y][::-1]), 2)
-            L.append(f"      {{{KF_BITS}'d{k}, 4'd{y}}}: bits = {W}'h{v:0{(W + 3) // 4}x};")
+            L.append(f"      {{{KF_BITS}'d{k}, {ROW_BITS}'d{y}}}: bits = {W}'h{v:0{(W + 3) // 4}x};")
     L += [f"      default: bits = {W}'b{'x' * W};", "    endcase", "  end", "endmodule", "",
           "`default_nettype wire", ""]
     open(path, "w").write("\n".join(L))
@@ -401,7 +402,7 @@ def render_gif(path, frames, b, cells, step=2):
     from PIL import Image
     images = []
     for c, a, z in zip(cells, b[:-1], b[1:]):
-        chip = np.kron(scale2x(c), np.ones((4, 4), np.uint8))
+        chip = np.kron(scale2x(c), np.ones((160 // (2 * W),) * 2, np.uint8))
         for f in range(a, z):
             if f % step:
                 continue
@@ -418,11 +419,11 @@ def main():
     ap.add_argument("--frames", required=True, help="badapple80x60.bin (1-bit, 80x60, 30 fps)")
     ap.add_argument("--start", type=float, default=55.0, help="clip start in seconds (default 55)")
     ap.add_argument("--end", type=float, default=70.0, help="clip end in seconds (default 70)")
-    ap.add_argument("--keyframes", type=int, default=64)
+    ap.add_argument("--keyframes", type=int, default=128)
     ap.add_argument("--threshold", type=float, default=0.14,
                     help="no frame may differ from the source on more than this fraction of the screen (default 0.14)")
-    ap.add_argument("--margin", type=float, default=12.0,
-                    help="least error gain (dot-frames) for a cell flip in step 2 (default 12)")
+    ap.add_argument("--margin", type=float, default=1000.0,
+                    help="least error gain (dot-frames) for a cell flip in step 2 (default 1000: off)")
     ap.add_argument("--trigger", type=float,
                     help="instead of steps 1-3: a new keyframe whenever the picture changes on more than this "
                          "fraction of the screen (pictures still fitted; --keyframes, --threshold not used)")
@@ -462,7 +463,7 @@ def main():
     print(f"song: phrases {base}..{base + last_phrase} ({params['PHRASE_BITS']}-bit counter), {n_notes} notes, "
           f"original ticks {song_start}..{song_start + end_tick}")
 
-    json.dump({"keyframes": len(cells), "cells_w": W, "cells_h": H,
+    json.dump({"keyframes": len(cells), "cells_w": W, "cells_h": H, "row_bits": ROW_BITS,
                "error_mean": float(err.mean()), "error_max": float(err.max()),
                "start_frame": f0, "song_start_tick": song_start,
                "keyframe_frames": [int(k) for k in b[:-1]], "holds": [int(h) for h in holds],
