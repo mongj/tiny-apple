@@ -33,7 +33,7 @@ When the last keyframe has been shown, song and video stop: the speaker goes qui
 
 | Block | Cell area (synthesis, um2) |
 |---|---|
-| Keyframe pictures (64 x 20x15 cells) | ~14,200 |
+| Keyframe pictures (64 x 20x15 cells) | ~14,100 |
 | Everything else: VGA timing, keyframe sequencer and hold times, Scale2x, song engine and tables | ~17,200 |
 
 The tile is 346.64 x 160.72 um. What decides how good the picture can be is the area of the picture table, so the clip is tuned for error per gate:
@@ -43,11 +43,11 @@ The tile is 346.64 x 160.72 um. What decides how good the picture can be is the 
 * **Don't-care table entries.** Rows 15 and up and keyframes past the last are never read, so the generated tables leave them undefined and synthesis can share more logic.
 * **Pre-optimised picture table.** `tools/optimize_rom.py` gives ABC's `&deepsyn` 15 minutes on the picture table and writes the result as an AND/inverter netlist (`src/video_rom.v`), about a quarter smaller than the plain case statement. The script checks the netlist against the readable tables (`tools/video_rom_table.v`) on every address the chip reads.
 * **Module-by-module synthesis** (`SYNTH_HIERARCHY_MODE` = `deferred_flatten`), which keeps the tables from being merged into the top level before they are optimised.
-* **Layout settings.** The design-rule repair limits are raised from 3 ns / fanout 10 to 8 ns / 30 (the GF180 cells are characterised up to 8.6 ns); at the defaults, repair grew the cell area by half. Placement target density is 82%. At this fill, which density routes cleanly is close to luck: for this design 80% and 84% left hundreds of routing violations.
+* **Layout settings.** The design-rule repair limits are raised from 3 ns / fanout 10 to 8 ns / 30 (the GF180 cells are characterised up to 8.6 ns); at the defaults, repair grew the cell area by half. Placement target density is 84%. At this fill, which density routes cleanly is close to luck: for this design 80% and 82% left routing violations.
 
-The final layout uses 71% of the core and passes routing, DRC, LVS and antenna checks. Global routing puts Metal3, the only horizontal routing layer, at 102% of its derated capacity, and the detailed router clears it.
+The final layout uses 71% of the core and passes routing, DRC, LVS and antenna checks. Global routing puts Metal3, the only horizontal routing layer, at 96% of its derated capacity.
 
-Setup slack at 25.175 MHz is +8.1 ns at the typical corner (25 C, 3.3 V). The slow corner (125 C, 3.0 V) misses by 27 ns.
+Setup slack at 25.175 MHz is +9.0 ns at the typical corner (25 C, 3.3 V). The slow corner (125 C, 3.0 V) misses by 25 ns.
 
 ## How to test
 
