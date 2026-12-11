@@ -4,31 +4,41 @@
  *
  * Bad Apple!! melody: the lean 33-flip-flop rewrite by cider
  * (pcider/tt-bad-apple-art, src/player.v) of shadow1229's TT03 player.
- * Tables are in song_rom.v (unchanged from that project).
+ * Tables: src/song_rom.v, cut down from that project's by tools/gen_clip.py.
  *
  * Changes for this project:
  *   - plain clk/rst/ce ports;
- *   - the song loops after phrase LAST_PHRASE instead of running through
- *     the ~3 minutes of filler phrases that follow the 219 s song; on a loop
- *     it restarts at phrase 1, note 7, which is where reset leads after its
- *     2-tick phrase 0;
- *   - phrase and note are exported as the video time base, so the video
- *     needs no frame counter of its own.
- * Up to the loop point the speaker bitstream is identical to the original
- * (checked by test/song_tb.v).
+ *   - the chip plays one stretch of the song, which may start in the middle
+ *     of a note. Reset loads the original player's whole state at the start
+ *     of the stretch (note NOTE0 of the phrase that the counter calls 0, and
+ *     CYCLE0, TICKS0, COUNTER0, SPEAKER0), so from the first tick on the
+ *     player runs exactly as the original does from that point. The phrase
+ *     counter is relative to that phrase and PHRASE_BITS wide; src/song_rom.v
+ *     holds just those phrases, and the top level stops the tick when the
+ *     clip ends.
+ *   - HIGHKEY_FROM is the relative phrase where the original's high key
+ *     section (absolute phrase 129) begins.
+ * Over the clip the speaker bitstream is identical to the original from the
+ * same point on (checked by test/song_tb.v).
  */
 
 `default_nettype none
 
 module bad_apple_song #(
-    parameter [7:0] LAST_PHRASE = 8'd154
+    parameter integer PHRASE_BITS  = 8,
+    parameter integer NOTE0        = 0,
+    parameter integer HIGHKEY_FROM = 129,
+    parameter integer CYCLE0       = 0,
+    parameter integer TICKS0       = 2047,
+    parameter integer COUNTER0     = 0,
+    parameter integer SPEAKER0     = 0
 ) (
     input  wire       clk,
     input  wire       rst,
     input  wire       ce,        // 12 kHz song tick
     output reg        speaker,
-    output reg  [7:0] phrase,    // song position, 1..LAST_PHRASE (0 only right after reset)
-    output reg  [2:0] note       // note of the phrase, counts down from 7
+    output reg  [PHRASE_BITS-1:0] phrase,  // song position, relative to the reset phrase
+    output reg  [2:0]             note     // note of the phrase, counts down from 7
 );
 
   reg [1:0]  cycle;
@@ -40,7 +50,7 @@ module bad_apple_song #(
   wire [7:0]  freq;
   wire [10:0] seed;
 
-  wire is_highkey = (phrase >= 8'd129);
+  wire is_highkey = ({{(32-PHRASE_BITS){1'b0}}, phrase} >= HIGHKEY_FROM);
   wire last_note  = tone[6];
 
   song_phrase_rom phrase_rom_i (.a(phrase), .d(phrase_code));
@@ -51,18 +61,17 @@ module bad_apple_song #(
   wire gap         = (ticks == 11'h7ff);
   wire step        = ce && gap && (cycle == 2'd0);
   wire next_phrase = step && last_note;
-  wire song_loop   = next_phrase && (phrase == LAST_PHRASE);
 
   always @(posedge clk) begin
     if (rst) begin
-      phrase  <= 8'd0;
-      note    <= 3'd0;
-      cycle   <= 2'd0;
-      ticks   <= 11'h7ff;
-      counter <= 8'd0;
-      speaker <= 1'b0;
+      phrase  <= {PHRASE_BITS{1'b0}};
+      note    <= NOTE0[2:0];
+      cycle   <= CYCLE0[1:0];
+      ticks   <= TICKS0[10:0];
+      counter <= COUNTER0[7:0];
+      speaker <= SPEAKER0[0];
     end else begin
-      phrase  <= song_loop ? 8'd1 : (phrase + {7'd0, next_phrase});
+      phrase  <= phrase + {{(PHRASE_BITS-1){1'b0}}, next_phrase};
       note    <= next_phrase ? 3'd7 : (note - {2'd0, step});
       cycle   <= cycle + {1'b0, ce};
       counter <= (ce && (gap || (counter == 8'd0))) ? freq : (counter - {7'd0, ce});

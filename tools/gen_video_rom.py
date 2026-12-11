@@ -23,7 +23,8 @@ import numpy as np
 
 W, H = 16, 12          # stored cells (Scale2x doubles them)
 SRC_W, SRC_H = 80, 60
-FPS_TICKS = 400        # song ticks (12 kHz) per 30 fps video frame
+TICK_HZ = 25175000 / 800 * 8 / 21  # song tick: 8 per 21 VGA lines (11,988 Hz)
+VIDEO_FPS = 30
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
@@ -199,7 +200,7 @@ def main():
     nf = frames.shape[0]
     events = load_notes(args.notes)
     # video frame at which each song position starts
-    starts = [min(nf, (t + FPS_TICKS // 2) // FPS_TICKS) for _, _, t in events]
+    starts = [min(nf, int(round(t * VIDEO_FPS / TICK_HZ))) for _, _, t in events]
     starts[0] = 0
     edges = sorted(set(starts) | {nf})
     C, N = cell_counts(frames)

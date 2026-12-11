@@ -13,15 +13,26 @@
 
   "//": "PL_TARGET_DENSITY_PCT - You can increase this if Global Placement fails with error GPL-0302.",
   "//": "Users have reported that values up to 80 worked well for them.",
-  "PL_TARGET_DENSITY_PCT": 60,
+  "//": "82 here. Which density routes cleanly is close to luck at this fill: for this design 80 and 84 left hundreds of violations.",
+  "PL_TARGET_DENSITY_PCT": 82,
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
-  "//": "The value is in nanoseconds, so 20ns == 50MHz.",
-  "CLOCK_PERIOD": 20,
+  "//": "The value is in nanoseconds, so 20ns == 50MHz. This design runs at 25.175 MHz (VGA).",
+  "CLOCK_PERIOD": 39.7,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
   "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,
+
+  "//": "Design-rule repair limits, raised from 3 ns / 10: the keyframe ROM's address nets fan out",
+  "//": "widely, and at the defaults repair grew the cell area by half. 8 ns is still inside the",
+  "//": "8.6 ns the GF180 cells are characterised for.",
+  "MAX_TRANSITION_CONSTRAINT": 8,
+  "MAX_FANOUT_CONSTRAINT": 30,
+
+  "//": "Synthesise each module on its own, then flatten: the keyframe tables (src/video_rom.v)",
+  "//": "come out about 2,000 um2 smaller than when they are flattened into the top level first.",
+  "SYNTH_HIERARCHY_MODE": "deferred_flatten",
 
   "//": "RUN_LINTER, LINTER_INCLUDE_PDK_MODELS - Disabling the linter is not recommended!",
   "RUN_LINTER": 1,

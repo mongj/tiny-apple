@@ -3,12 +3,14 @@
 # Chip-level tests for Tiny Apple (cocotb, Icarus).
 #   test_vga_sync      640x480 @ 60 Hz hsync/vsync timing
 #   test_keyframes     the picture drawn for several keyframes matches the
-#                      Scale2x model of tools/video_keyframes.json, dot by dot
-#                      (RTL only: forces the keyframe counter)
+#                      Scale2x model of tools/clip.json, dot by dot (40x30)
+#                      (RTL only beyond keyframe 0: forces the keyframe counter)
 #   test_audio_pause   the speaker toggles, and ui[0] freezes it
+#   test_clip_end      after the last keyframe's hold, the clip stops: the
+#                      picture stays and the speaker goes quiet (RTL only)
 #
-# The song itself is checked tick for tick against the TT03 player by
-# test/song_tb.v.
+# The song is checked tick for tick against the TT03 player by test/song_tb.v,
+# and the keyframe schedule over the whole clip by test/clip_tb.v.
 
 import json
 import os
@@ -22,12 +24,15 @@ H_TOTAL, V_TOTAL = 800, 525
 GL = os.environ.get("GATES") == "yes"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-with open(os.path.join(HERE, "..", "tools", "video_keyframes.json")) as f:
-    KEYFRAMES = [[[int(c) for c in row] for row in kf] for kf in json.load(f)["keyframes"]]
+with open(os.path.join(HERE, "..", "tools", "clip.json")) as f:
+    CLIP = json.load(f)
+CW, CH = CLIP["cells_w"], CLIP["cells_h"]   # cells; the chip draws 2CW x 2CH dots of DOT px
+DOT = 640 // (2 * CW)
+KEYFRAMES = [[[int(c) for c in kf[CW * y:CW * y + CW]] for y in range(CH)] for kf in CLIP["keyframes_cells"]]
 
 
 def scale2x(kf):
-    """Dots (32x24) as the chip draws them: EPX with edge replication."""
+    """Dots as the chip draws them: EPX with edge replication."""
     h, w = len(kf), len(kf[0])
 
     def at(y, x):
@@ -115,16 +120,16 @@ async def test_vga_sync(dut):
 async def check_picture(dut, beam, k):
     want = scale2x(KEYFRAMES[k])
     bad = 0
-    for dy in range(24):
-        for dx in range(32):
-            await beam.goto(dx * 20 + 10, dy * 20 + 10)
+    for dy in range(2 * CH):
+        for dx in range(2 * CW):
+            await beam.goto(dx * DOT + DOT // 2, dy * DOT + DOT // 2)
             got = 1 if pixel(dut) == 0x77 else 0
             assert pixel(dut) in (0, 0x77), "colour bits disagree"
             if got != want[dy][dx]:
                 bad += 1
     rows = ["".join("#" if c else "." for c in r) for r in want]
     assert bad == 0, f"keyframe {k}: {bad} dots differ; expected\n" + "\n".join(rows)
-    dut._log.info(f"keyframe {k}: all 768 dots match")
+    dut._log.info(f"keyframe {k}: all {4 * CW * CH} dots match")
 
 
 @cocotb.test()
@@ -176,3 +181,29 @@ async def test_audio_pause(dut):
     paused = await toggles(200_000)
     assert paused == 0, f"speaker toggled {paused} times while paused"
     dut._log.info(f"speaker toggled {playing} times playing, {paused} paused")
+
+
+@cocotb.test(skip=GL)
+async def test_clip_end(dut):
+    await start(dut)
+    await sync_to_vsync(dut)
+    beam = Beam(dut)
+    top = dut.user_project
+    last = len(KEYFRAMES) - 1
+    # jump to the final video frame of the last keyframe
+    await RisingEdge(dut.clk)
+    beam.pos = (beam.pos + 1) % (H_TOTAL * V_TOTAL)
+    top.kf.value = last
+    top.shown.value = CLIP["holds"][-1] - 1
+    # two VGA frames: the last video frame ends, the clip is done
+    await beam.goto(0, 0, frames_ahead=2)
+    assert int(top.done.value) == 1, "clip did not end after the last keyframe"
+    await check_picture(dut, beam, last)
+    await RisingEdge(dut.clk)
+    await ReadOnly()
+    first = int(dut.uio_out.value) & 0xC0
+    for _ in range(3000):
+        await ClockCycles(dut.clk, 100)
+        await ReadOnly()
+        assert int(dut.uio_out.value) & 0xC0 == first == 0x40, "speaker not silent after the clip"
+    assert int(top.kf.value) == last
